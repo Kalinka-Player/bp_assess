@@ -1,0 +1,87 @@
+name: Linux
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Debian 13 (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    container: debian:trixie-slim
+    timeout-minutes: 15
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Install build and test dependencies
+        run: |
+          test "$(dpkg --print-architecture)" = "${{ matrix.arch }}"
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git build-essential \
+            pkg-config libasound2-dev python3-numpy flac
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build, test and package
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            echo "$GITHUB_REF_NAME" | grep -Ex 'v[0-9]+\.[0-9]+\.[0-9]+'
+            version=${GITHUB_REF_NAME#v}
+          else
+            version="0.0.0~ci$GITHUB_RUN_NUMBER"
+          fi
+          make test package deb VERSION="$version"
+          deb="dist/bp-assess-debian13-${{ matrix.arch }}.deb"
+          test "$(dpkg-deb -f "$deb" Version)" = "$version"
+          test "$(dpkg-deb -f "$deb" Architecture)" = "${{ matrix.arch }}"
+          apt-get install -y --no-install-recommends "./$deb"
+          ./tests/installed.sh
+      - name: Include the tested audio pack once
+        if: matrix.arch == 'amd64'
+        run: cp downloads/bp-assess-fixtures.zip dist/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bp-assess-linux-${{ matrix.arch }}
+          path: |
+            dist/*.deb
+            dist/*.tar.gz
+            dist/*.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub release
+    needs: build
+    if: github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: bp-assess-linux-*
+          path: release
+          merge-multiple: true
+      - name: Publish tested binaries, probes and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: release
+        run: |
+          sha256sum bp-assess-debian13-{amd64,arm64}.deb \
+            bp-assess-linux-{amd64,arm64}.tar.gz bp-assess-fixtures.zip > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "bp-assess $GITHUB_REF_NAME" \
+            --notes 'Install the Debian 13 package for your CPU with `sudo apt install ./bp-assess-debian13-$(dpkg --print-architecture).deb`. Run `bp-assess generate` or download the nine WAV, FLAC and DSD test files in the ZIP. See the README for virtual ALSA setup.' \
+            *.deb *.tar.gz bp-assess-fixtures.zip SHA256SUMS

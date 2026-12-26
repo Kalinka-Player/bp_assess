@@ -1,0 +1,8 @@
+/build/
+/dist/
+/fixtures/
+/session/
+__pycache__/
+*.bpa
+*.part
+.venv/
